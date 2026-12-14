@@ -115,6 +115,7 @@ class TGLFNNukaeaModelTest(parameterized.TestCase):
   def test_matches_onnx(self, machine):
     """The model reproduces the original ONNX models."""
     model = tglfnn_ukaea_model.TGLFNNukaeaModel(machine=machine)
+    self.assertEqual(model.architecture, "mlp")
     output_stds = tglfnn_ukaea_lib.load(machine, model.version)["output_std"]
     # Reference outputs of the ONNX models, distributed with the weights.
     reference = tglfnn_ukaea_lib.load_reference(machine, model.version)
@@ -136,6 +137,69 @@ class TGLFNNukaeaModelTest(parameterized.TestCase):
           expected[..., 1],
           rtol=1e-2,
           atol=1e-6 * output_std**2,
+      )
+
+  @parameterized.parameters((16,), (10, 16), (2, 3, 16))
+  def test_resnet_v42_predict_shape(self, *input_shape):
+    model = tglfnn_ukaea_model.TGLFNNukaeaModel(machine="step", version="5.0.2")
+    predictions = model.predict(jnp.ones(input_shape))
+    for label in model.output_labels:
+      self.assertEqual(predictions[label].shape, input_shape[:-1] + (2,))
+      self.assertEqual(predictions[label].dtype, jnp.float64)
+
+  @parameterized.parameters(False, True)
+  def test_resnet_v42_matches_onnx(self, use_jit):
+    """The STEP EM 5.0.x networks reproduce the original ONNX models."""
+    model = tglfnn_ukaea_model.TGLFNNukaeaModel(machine="step", version="5.0.2")
+    self.assertEqual(model.architecture, "resnet_v42")
+    reference = tglfnn_ukaea_lib.load_reference("step", "5.0.2")
+    predict = jax.jit(model.predict) if use_jit else model.predict
+    predictions = predict(jnp.asarray(reference["inputs"]))
+    for label in model.output_labels:
+      expected = reference[label]
+      # The outputs are in physical units, spanning orders of magnitude, so are
+      # compared relative to the reference (with a floor for small values).
+      mean_error = np.abs(predictions[label][..., 0] - expected[..., 0])
+      self.assertLess(
+          np.max(mean_error / np.maximum(np.abs(expected[..., 0]), 1.0)), 1e-4
+      )
+      # The variance calibration (exp of a linear function) amplifies float32
+      # rounding, as in the ONNX models themselves.
+      var_error = np.abs(predictions[label][..., 1] - expected[..., 1])
+      self.assertLess(
+          np.max(var_error / np.maximum(np.abs(expected[..., 1]), 2e-3)), 1e-2
+      )
+
+  def test_resnet_v42_identical_ensemble_members(self):
+    """An ensemble of identical members gives the single-member prediction."""
+    model_dict = tglfnn_ukaea_lib.load("step", "5.0.2")
+    output_labels = model_dict["output_labels"].tolist()
+    ensemble_dict = dict(model_dict)
+    for key, value in model_dict.items():
+      if key.split("/")[0] in output_labels and "/cal/" not in key:
+        ensemble_dict[key] = np.repeat(value, 3, axis=0)
+    ensemble_dict["num_estimators"] = np.full(len(output_labels), 3)
+    with mock.patch.object(
+        tglfnn_ukaea_model.tglfnn_ukaea_lib,
+        "load",
+        autospec=True,
+        return_value=ensemble_dict,
+    ):
+      ensemble = tglfnn_ukaea_model.TGLFNNukaeaModel("step", "5.0.2")
+    single = tglfnn_ukaea_model.TGLFNNukaeaModel("step", "5.0.2")
+    self.assertEqual(ensemble.n_ensemble, 3)
+    self.assertEqual(single.n_ensemble, 1)
+
+    reference = tglfnn_ukaea_lib.load_reference("step", "5.0.2")
+    inputs = jnp.asarray(reference["inputs"])
+    ensemble_predictions = ensemble.predict(inputs)
+    single_predictions = single.predict(inputs)
+    for label in output_labels:
+      np.testing.assert_allclose(
+          ensemble_predictions[label],
+          single_predictions[label],
+          rtol=1e-3,
+          atol=1e-6,
       )
 
 

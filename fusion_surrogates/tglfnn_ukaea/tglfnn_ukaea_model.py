@@ -31,18 +31,28 @@
 from collections.abc import Mapping
 from typing import Any, Literal
 
-from fusion_surrogates.common import networks
-from fusion_surrogates.common import transforms
+from fusion_surrogates.tglfnn_ukaea import mlp
+from fusion_surrogates.tglfnn_ukaea import resnet_v42
 import jax
 import jax.numpy as jnp
 import numpy as np
 import tglfnn_ukaea as tglfnn_ukaea_lib
 
+# Each architecture module provides `load(model_dict) -> Network` and
+# `predict(network, inputs) -> (n_outputs, ..., 2)`.
+_ARCHITECTURES = {
+    mlp.ARCHITECTURE: mlp,
+    resnet_v42.ARCHITECTURE: resnet_v42,
+}
+
 
 class TGLFNNukaeaModel:
   """UKAEA TGLF surrogate.
 
-  This implementation is based on the original ONNX models.
+  This implementation is based on the original ONNX models. Two architectures
+  are supported: ensembles of MLPs (see `mlp`) and, for the STEP EM 5.0.x
+  networks, ensembles of residual MLPs with an asinh output transform and a
+  variance calibration (see `resnet_v42`).
   This object is intended for use as static argument to jitted JAX
   functions. It therefore is immutable and hashes by value,
   not id.
@@ -72,58 +82,23 @@ class TGLFNNukaeaModel:
     self._variance_epsilon: jax.Array = jnp.asarray(
         model_dict["variance_epsilon"], dtype=jnp.float32
     )
-
-    # The outputs and ensemble members are applied by vmapping a single
-    # GaussianMLP over stacked parameters, so all outputs must share the same
-    # architecture.
-    for key in ("num_estimators", "num_layers", "hidden_size"):
-      if len(np.unique(model_dict[key])) != 1:
-        raise ValueError(
-            f"{key} differs between outputs ({model_dict[key]}), which is not"
-            " supported"
-        )
+    if len(np.unique(model_dict["num_estimators"])) != 1:
+      raise ValueError(
+          "num_estimators differs between outputs"
+          f" ({model_dict['num_estimators']}), which is not supported"
+      )
     self._n_ensemble: int = model_dict["num_estimators"][0].item()
-    self._network = networks.GaussianMLP(
-        num_hiddens=model_dict["num_layers"][0].item(),
-        hidden_size=model_dict["hidden_size"][0].item(),
-        dropout=0.0,  # Only used for training
-        activation=model_dict["activation"].item(),
-    )
 
-    # Construct a PyTree of parameters
-    # - Weights are stored per layer as (n_ensemble, out, in), i.e. transposed
-    #   compared to the flax kernel
-    # - "{output}/layer_{j}/{weight,bias}" -> "Dense_{j}/{kernel,bias}"
-    # - Stacked for vmapping, with leading axes (n_outputs, n_ensemble)
-    # - Stack on CPU in numpy, then convert to JAX arrays in float32.
-    self._params = {
-        f"Dense_{j}": {
-            "kernel": jnp.asarray(
-                np.stack([
-                    model_dict[f"{label}/layer_{j}/weight"]
-                    for label in self.output_labels
-                ]).swapaxes(-1, -2),
-                dtype=jnp.float32,
-            ),
-            "bias": jnp.asarray(
-                np.stack([
-                    model_dict[f"{label}/layer_{j}/bias"]
-                    for label in self.output_labels
-                ]),
-                dtype=jnp.float32,
-            ),
-        }
-        for j in range(self._network.num_hiddens)
-    }
-
-    # The input stats are (n_outputs, n_inputs) and the output stats
-    # (n_outputs,), stored in float64 to match the ONNX models.
-    self._input_means = jnp.asarray(model_dict["input_mean"], dtype=jnp.float64)
-    self._input_stds = jnp.asarray(model_dict["input_std"], dtype=jnp.float64)
-    self._output_means = jnp.asarray(
-        model_dict["output_mean"], dtype=jnp.float64
-    )
-    self._output_stds = jnp.asarray(model_dict["output_std"], dtype=jnp.float64)
+    self._architecture: str
+    if self._machine == "multimachine":
+      self._architecture = mlp.ARCHITECTURE
+    else:
+      match self._version:
+        case "5.0.2":
+          self._architecture = resnet_v42.ARCHITECTURE
+        case _:
+          self._architecture = mlp.ARCHITECTURE
+    self._network = _ARCHITECTURES[self._architecture].load(model_dict)
 
     # __init__ method is done, activate immutability
     self._frozen = True
@@ -149,6 +124,11 @@ class TGLFNNukaeaModel:
     return self._output_labels
 
   @property
+  def architecture(self) -> str:
+    """Network architecture: "mlp" or "resnet_v42"."""
+    return self._architecture
+
+  @property
   def variance_epsilon(self) -> jax.Array:
     """Per-output epsilon added to each ensemble member's predicted variance."""
     return self._variance_epsilon
@@ -170,64 +150,12 @@ class TGLFNNukaeaModel:
       array of shape `(..., 2)` containing `[mean, variance]` along the
       trailing axis.
     """
-    # Vmap over the output axis of the stacked parameters and per-output
-    # statistics, giving predictions of shape (n_outputs, ..., 2).
-    predictions = jax.vmap(
-        self._predict_single_output,
-        in_axes=(None, 0, 0, 0, 0, 0, 0),
-    )(
-        inputs,
-        self._params,
-        self._variance_epsilon,
-        self._input_means,
-        self._input_stds,
-        self._output_means,
-        self._output_stds,
-    )
-
+    # Predictions of shape (n_outputs, ..., 2). The MLPs already return
+    # float64; the resnet_v42 networks, like their ONNX models, run in float32.
+    predictions = _ARCHITECTURES[self._architecture].predict(
+        self._network, inputs
+    ).astype(jax.dtypes.canonicalize_dtype(jnp.float64))
     return {label: predictions[i] for i, label in enumerate(self.output_labels)}
-
-  def _predict_single_output(
-      self,
-      inputs: jax.Array,
-      params: Mapping[str, Mapping[str, jax.Array]],
-      variance_epsilon: jax.Array,
-      input_mean: jax.Array,
-      input_std: jax.Array,
-      output_mean: jax.Array,
-      output_std: jax.Array,
-  ) -> jax.Array:
-    """Predicts unnormalised [mean, variance] for a single output flux."""
-    # Like the ONNX models, input and output normalisations run in float64
-    # around the float32 network.
-    normalized_inputs = transforms.normalize(
-        inputs, mean=input_mean, stddev=input_std
-    ).astype(jnp.float32)
-
-    # Vmap over the ensemble axis of this output's parameters, giving
-    # predictions of shape (n_ensemble, ..., 2).
-    member_predictions = jax.vmap(
-        lambda p: self._network.apply(
-            {"params": p}, normalized_inputs, deterministic=True
-        )
-    )(params)
-    assert isinstance(member_predictions, jax.Array)
-
-    # Combine the ensemble members
-    member_means = member_predictions[..., 0]
-    mean = jnp.mean(member_means, axis=0)
-    # Aleatoric uncertainty = mean of the predicted variances (plus epsilon)
-    aleatoric = jnp.mean(member_predictions[..., 1], axis=0) + variance_epsilon
-    # Epistemic uncertainty = variance of the predicted means
-    epistemic = jnp.mean(jnp.square(member_means - mean), axis=0)
-
-    mean = transforms.unnormalize(mean, mean=output_mean, stddev=output_std)
-    variance = transforms.unnormalize(
-        aleatoric + epistemic,
-        mean=jnp.zeros_like(output_mean),
-        stddev=output_std**2,
-    )
-    return jnp.stack([mean, variance], axis=-1)
 
   def __hash__(self) -> int:
     return hash((self.machine, self.version))
